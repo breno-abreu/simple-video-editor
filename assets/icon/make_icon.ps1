@@ -21,11 +21,12 @@ foreach ($s in $sizes) {
     $g = [Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = 'AntiAlias'; $g.PixelOffsetMode = 'HighQuality'; $g.Clear([Drawing.Color]::Transparent)
     $k = $s / 100.0
-    $blue = [Drawing.Color]::FromArgb(0x4E, 0x68, 0xC8)
-    $coral = [Drawing.Color]::FromArgb(0xCB, 0x58, 0x5A)
+    $black = [Drawing.Color]::FromArgb(0x11, 0x11, 0x11)
+    $blue = [Drawing.Color]::White   # desenho todo em branco (nomes antigos mantidos)
+    $coral = [Drawing.Color]::White
     # fundo claro arredondado
     $bg = RoundPath 0 0 $s $s (24 * $k)
-    $g.FillPath((New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(0xEE, 0xF0, 0xF4))), $bg)
+    $g.FillPath((New-Object Drawing.SolidBrush ($black)), $bg)
     # tela
     $screen = RoundPath (19 * $k) (22 * $k) (62 * $k) (44 * $k) (9 * $k)
     $g.DrawPath((New-Object Drawing.Pen $blue, ([single](6.375 * $k))), $screen)
@@ -43,6 +44,9 @@ foreach ($s in $sizes) {
     $line.StartCap = 'Round'; $line.EndCap = 'Round'
     $g.DrawLine($line, [single](27 * $k), [single](80 * $k), [single](73 * $k), [single](80 * $k))
     # cursor de reprodução
+    $gap = New-Object Drawing.Pen $black, ([single](9 * $k))   # contorno preto: separa o cursor da linha
+    $gap.StartCap = 'Round'; $gap.EndCap = 'Round'
+    $g.DrawLine($gap, [single](58 * $k), [single](72.5 * $k), [single](58 * $k), [single](87.5 * $k))
     $ph = New-Object Drawing.Pen $coral, ([single](4.5 * $k))
     $ph.StartCap = 'Round'; $ph.EndCap = 'Round'
     $g.DrawLine($ph, [single](58 * $k), [single](72.5 * $k), [single](58 * $k), [single](87.5 * $k))

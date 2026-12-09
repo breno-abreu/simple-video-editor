@@ -1777,7 +1777,17 @@ bool App::iconButton(const char* id, const char* icon, ImVec2 pos, ImVec2 size, 
     }
     if (bgc) dl->AddRectFilled(pos, b, bgc, round);
     ImFont* f = style == 0 ? fIcon_ : fIconLg_;
-    textCentered(dl, f, pos, b, fg, icon);
+    // ícone de um só caractere: centraliza pelo desenho real do glyph (não pela caixa da fonte)
+    unsigned int cp = 0;
+    const char* end = icon + ImTextCharFromUtf8(&cp, icon, nullptr);
+    const ImFontGlyph* g = *end == 0 ? f->FindGlyphNoFallback((ImWchar)cp) : nullptr;
+    if (g) {
+        float gx = (pos.x + b.x) * 0.5f - (g->X0 + g->X1) * 0.5f, gy = (pos.y + b.y) * 0.5f - (g->Y0 + g->Y1) * 0.5f;
+        if (cp == 0xf04b) gx += (g->X1 - g->X0) * 0.10f;  // "play": centro visual do triângulo fica à direita
+        dl->AddText(f, f->FontSize, ImVec2(std::round(gx), std::round(gy)), fg, icon);
+    } else {
+        textCentered(dl, f, pos, b, fg, icon);
+    }
     if (tip && ImGui::IsItemHovered()) ImGui::SetItemTooltip("%s", tip);
     return clicked;
 }
