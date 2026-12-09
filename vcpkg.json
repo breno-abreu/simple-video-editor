@@ -1,0 +1,12 @@
+{
+  "name": "simple-video-editor",
+  "version-string": "1.0.0",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": ["avcodec", "avformat", "swscale", "swresample", "gpl", "x264", "dav1d"]
+    }
+  ],
+  "builtin-baseline": "3687370b4936bd56df2dcb81a710b888ba507c6c"
+}

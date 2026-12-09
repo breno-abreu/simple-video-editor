@@ -1,0 +1,34 @@
+// Recursos do Windows: fontes embutidas e informações de versão do .exe
+#include <winver.h>
+#include "resource.h"
+#include "version.h"
+
+// ícone do executável e da janela (gerado por assets/icon/make_icon.ps1)
+IDI_APP ICON "@ICON_DIR@/app.ico"
+
+IDR_FONT_REGULAR RCDATA "@FONTS_DIR@/Inter-Medium.ttf"
+IDR_FONT_BOLD    RCDATA "@FONTS_DIR@/Inter-SemiBold.ttf"
+IDR_FONT_ICONS   RCDATA "@FONTS_DIR@/fa-solid-900.ttf"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH, 0
+ PRODUCTVERSION APP_VERSION_MAJOR, APP_VERSION_MINOR, APP_VERSION_PATCH, 0
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041604B0"
+    BEGIN
+      VALUE "FileDescription", "Simple Video Editor"
+      VALUE "ProductName",     "Simple Video Editor"
+      VALUE "FileVersion",     APP_VERSION
+      VALUE "ProductVersion",  APP_VERSION
+      VALUE "OriginalFilename","SimpleVideoEditor.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0416, 1200
+  END
+END

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- Simple Video Editor — mesma família do ícone do Simple Recorder (fundo claro, azul + coral) -->
+  <rect width="100" height="100" rx="24" fill="#EEF0F4"/>
+  <!-- tela -->
+  <rect x="19" y="22" width="62" height="44" rx="9" fill="none" stroke="#4E68C8" stroke-width="6.375"/>
+  <!-- play -->
+  <path d="M44 34.5 L59 44 L44 53.5 Z" fill="#CB585A" stroke="#CB585A" stroke-width="3" stroke-linejoin="round"/>
+  <!-- linha do tempo -->
+  <path d="M27 80 H73" stroke="#4E68C8" stroke-width="6" stroke-linecap="round"/>
+  <!-- cursor de reprodução -->
+  <path d="M58 72.5 V87.5" stroke="#CB585A" stroke-width="4.5" stroke-linecap="round"/>
+</svg>
