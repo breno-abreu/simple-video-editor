@@ -1,0 +1,3 @@
+Simple Video Editor - pendências
+(apagar cada item daqui quando ele for implementado)
+

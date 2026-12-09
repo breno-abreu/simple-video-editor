@@ -17,6 +17,7 @@ struct ExportJob {
     Lane video, audio;
     std::vector<std::shared_ptr<Source>> sources;
     VideoAdjust adjust;
+    std::shared_ptr<const Lut3D> cube;  // LUT 3D opcional
     int rotation = 0;           // rotação do projeto (graus, sentido horário)
     int width = 0, height = 0;  // tamanho do projeto antes da rotação (= vídeo original)
     int fpsNum = 30, fpsDen = 1;

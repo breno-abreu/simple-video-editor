@@ -24,14 +24,16 @@ The app opens straight into an empty, untitled project. Drag video files onto th
 | Go to start / end | **Home** / **End** |
 | Step one frame / one second | **← →** / **Shift + ← →** |
 | Split clips at the playhead | **S** (or the scissors button). With a selection, only the selected tracks are split |
-| Select | Drag on the tracks. Dragging across both tracks selects both. Clicking a clip's title bar selects the clip and its pair on the other track |
+| Select | Click a clip's title bar to select it (**Ctrl+click** adds or removes clips). Or drag on the tracks to select a range; dragging across both tracks selects both. The video and audio tracks are independent |
 | Delete selection | **Delete** (leaves a gap) · **Shift+Delete** (deletes and closes the gap) |
-| Move a part | Drag a clip's title bar (it takes its pair on the other track along; **Alt** moves only that track), or **Ctrl+X** then **Ctrl+V** at the playhead. Moved clips overwrite what is underneath. Clips snap to the playhead and to other clips' edges |
-| Trim a clip | Drag its left or right edge (**Alt**: only that track) |
+| Move a part | Drag a clip's title bar (it moves the whole selection), or **Ctrl+X** then **Ctrl+V** at the playhead. Moved clips overwrite what is underneath. Clips snap to the playhead and to other clips' edges |
+| Move everything / sync | The ↔ button (or **M**) selects every clip in both tracks; drag any of them to move video and audio together, even before 0:00. Whatever ends up before 0:00 is hidden from playback and export, not deleted. **Esc** or **M** leaves this mode |
+| Trim a clip | Drag its left or right edge |
 | Copy / paste | **Ctrl+C** / **Ctrl+V** (pastes at the playhead, overwriting) |
 | Select all | **Ctrl+A** |
 | Rotate the video | The ↺ ↻ buttons in the side panel (90° steps, landscape ↔ portrait) |
-| Color | Exposure, Contrast, Shadows and Highlights sliders. Double-click resets; Ctrl+drag for fine control; the mouse wheel steps |
+| Color | Exposure, Contrast, Shadows, Highlights, Saturation, Temperature (blue ↔ yellow) and Tint (green ↔ magenta) sliders. Double-click resets; Ctrl+drag for fine control; the mouse wheel steps |
+| LUT | "Load LUT (.cube)" applies a 3D LUT to the whole video, before the sliders. The × button removes it |
 | Audio volume | Fader from −∞ to +24 dB. Double-click resets to 0 dB; Ctrl+drag for fine control; the mouse wheel changes 0.5 dB |
 | Zoom | Ctrl or Alt + mouse wheel, Ctrl+= / Ctrl+- and Ctrl+0 (fit to screen) |
 | Timeline height | Drag the line between the preview and the timeline (double-click resets it). It is saved for next time |

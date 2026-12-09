@@ -134,8 +134,11 @@ private:
     bool choiceCard(const char* id, const char* title, const char* line1, const char* line2, bool selected, ImVec2 size);
     bool iconButton(const char* id, const char* icon, ImVec2 pos, ImVec2 size, const char* tip, int style,
                     bool enabled = true, bool active = false);
+    void loadLut();
+    bool isSelected(int lane, const Clip& c) const;
+    void toggleSync();
     bool adjustSlider(const char* id, const char* label, float& v, float lo, float hi, float step, const char* fmt,
-                      float width);
+                      float width, ImU32 grad0 = 0, ImU32 grad1 = 0);
     void drawMeter(ImVec2 p, ImVec2 size, const MeterState& m);
     bool clipLed(const char* id, ImVec2 p, ImVec2 size, const MeterState& a, const MeterState& b);
     void drawFader(ImVec2 p, ImVec2 size);
@@ -166,6 +169,7 @@ private:
     int projW_ = 0, projH_ = 0, fpsNum_ = 30, fpsDen_ = 1;  // tamanho do primeiro vídeo importado
     int rotation_ = 0;                                      // 0, 90, 180, 270 (sentido horário)
     VideoAdjust adjust_;
+    std::shared_ptr<const Lut3D> cube_;  // LUT 3D carregada (opcional)
     float gainDb_ = 0.f;
     int outIdx_ = -1;
     std::string outputErr_;
@@ -189,8 +193,14 @@ private:
     enum class Drag { None, Select, Move, TrimL, TrimR, Scrub, Scroll, Split };
     Drag drag_ = Drag::None;
     int dragLane_ = 0;          // faixa do clipe sendo movido/aparado
-    int dragIdx_ = -1, dragPartner_ = -1;  // índices do clipe e do parceiro na outra faixa
-    Clip dragOrig_{}, dragPartnerOrig_{};
+    Clip dragOrig_{};           // clipe sob o mouse quando o arraste começou
+    struct LaneClip {
+        int lane;
+        Clip c;
+    };
+    std::vector<LaneClip> dragGroup_;  // clipes que se movem juntos (posição original)
+    std::vector<LaneClip> selClips_;   // clipes selecionados (clique na barra; Ctrl+clique soma)
+    bool syncMode_ = false;            // "mover tudo": vídeo e áudio juntos, podendo passar antes do 0
     int64_t dragDelta_ = 0;
     bool dragStarted_ = false;
     float dragX0_ = 0.f, dragY0_ = 0.f, splitOrig_ = 0.f;
@@ -210,6 +220,8 @@ private:
     std::vector<uint8_t> adjusted_;
     bool previewDirty_ = true;
     VideoAdjust shownAdjust_;
+    std::shared_ptr<const Lut3D> shownCube_;
+    float sideScroll_ = 0.f;  // rolagem do painel lateral (janela baixa)
     std::map<const Source*, Texture> thumbs_;
 
     std::string toastMsg_;

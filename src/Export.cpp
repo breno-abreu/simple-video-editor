@@ -170,9 +170,9 @@ bool Exporter::run(const ExportJob& job, std::atomic<float>* progress, const std
             sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_ITU709), 1, sws_getCoefficients(SWS_CS_ITU709), 0, 0,
                                      1 << 16, 1 << 16);
 
-        uint8_t lut[256];
-        Img::buildLut(job.adjust, lut);
-        const bool neutral = job.adjust.neutral();
+        Img::ColorPipe pipe;
+        Img::prepare(job.adjust, job.cube.get(), pipe);
+        const bool neutral = !Img::active(pipe);
         std::vector<uint8_t> canvas((size_t)W0 * H0 * 4), rotated, img;
         std::vector<float> mix((size_t)frameSize * kChannels);
 
@@ -222,7 +222,7 @@ bool Exporter::run(const ExportJob& job, std::atomic<float>* progress, const std
                     }
                     int w = 0, h = 0;
                     if (d->seekTo(c.in + (t - c.start)) && d->toRGBA(W0, H0, img, w, h, true)) {
-                        if (!neutral) Img::applyLut(img.data(), (size_t)w * h, lut);
+                        if (!neutral) Img::process(img.data(), (size_t)w * h, pipe);
                         w = std::min(w, W0);
                         h = std::min(h, H0);
                         const int x0 = (W0 - w) / 2, y0 = (H0 - h) / 2;

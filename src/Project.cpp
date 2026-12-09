@@ -34,6 +34,8 @@ bool save(const std::wstring& path, const ProjectData& p, std::string& err) {
         f << "gain " << p.gainDb << "\n";
         f << "adjust " << p.adjust.exposure << " " << p.adjust.contrast << " " << p.adjust.shadows << " "
           << p.adjust.highlights << "\n";
+        f << "color " << p.adjust.saturation << " " << p.adjust.temperature << " " << p.adjust.tint << "\n";
+        if (!p.lutPath.empty()) f << "lut " << Media::toUtf8(p.lutPath) << "\n";
         f << "playhead " << p.playhead << "\n";
         f << "view " << p.viewStart << " " << p.ticksPerPixel << "\n";
         f << "output " << p.outputName << "\n";
@@ -78,6 +80,8 @@ bool load(const std::wstring& path, ProjectData& p, std::string& err) {
         else if (key == "rotation") in >> p.rotation;
         else if (key == "gain") in >> p.gainDb;
         else if (key == "adjust") in >> p.adjust.exposure >> p.adjust.contrast >> p.adjust.shadows >> p.adjust.highlights;
+        else if (key == "color") in >> p.adjust.saturation >> p.adjust.temperature >> p.adjust.tint;
+        else if (key == "lut") p.lutPath = Media::fromUtf8(rest);
         else if (key == "playhead") in >> p.playhead;
         else if (key == "view") in >> p.viewStart >> p.ticksPerPixel;
         else if (key == "output") p.outputName = rest;

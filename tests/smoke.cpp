@@ -64,6 +64,21 @@ int wmain(int argc, wchar_t** argv) {
     job.adjust.exposure = 0.3f;
     job.adjust.contrast = 20.f;
     job.gain = 1.f;
+    job.adjust.saturation = -40.f;
+    job.adjust.temperature = 30.f;
+    job.adjust.tint = -20.f;
+    if (argc > 3) {  // LUT 3D opcional
+        auto cube = std::make_shared<Lut3D>();
+        if (!Img::loadCube(argv[3], *cube, err)) {
+            std::printf("FALHA LUT: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("LUT %d pontos\n", cube->n);
+        job.cube = cube;
+    }
+    // "mover tudo" para antes do 0: o primeiro 0,5 s fica escondido
+    for (Lane* l : {&job.video, &job.audio})
+        for (Clip& c : l->clips) c.start -= 24000;
 
     for (int fmt : {kExportMp4, kExportLossless}) {
         job.format = fmt;

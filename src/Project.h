@@ -16,6 +16,7 @@ struct ProjectData {
     int rotation = 0;
     float gainDb = 0.f;
     VideoAdjust adjust;
+    std::wstring lutPath;  // LUT 3D (.cube) aplicada no vídeo, ou vazio
     std::string outputName;
     int64_t playhead = 0;
     double viewStart = 0.0, ticksPerPixel = 2000.0;

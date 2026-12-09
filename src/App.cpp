@@ -25,7 +25,7 @@ namespace C {
 // Paleta de cores; preenchida por applyTheme().
 inline ImU32 bg, panel, panel2, panel3, hover, border, text, dim, faint, accent, accentHi, wave, rec, green, yellow, orange,
     well, knobTop, knobBot, knobBorder, knobGroove, knobCenter, knobShadow, dangerHover, dangerHeld, ledOff, ledOffText,
-    grid, selFill, playhead, errText, accentDeep, teal, tealWave, screen;
+    grid, selFill, playhead, errText, accentDeep, teal, tealWave, screen, tempCold, tempWarm, tintGreen, tintMagenta;
 constexpr ImU32 white = IM_COL32(255, 255, 255, 255);
 
 // Tema claro (único tema do app) — o mesmo do Simple Recorder.
@@ -49,6 +49,8 @@ void applyTheme() {
     playhead = IM_COL32(43, 47, 58, 225); errText = IM_COL32(180, 70, 72, 255);
     teal = IM_COL32(62, 150, 142, 255);   tealWave = IM_COL32(52, 138, 130, 255);
     screen = IM_COL32(22, 24, 30, 255);
+    tempCold = IM_COL32(96, 140, 214, 255);  tempWarm = IM_COL32(222, 190, 84, 255);
+    tintGreen = IM_COL32(104, 176, 112, 255); tintMagenta = IM_COL32(200, 98, 186, 255);
 }
 }  // namespace C
 
@@ -527,7 +529,11 @@ static bool sameLanes(const Lane& a, const Lane& b) { return a == b; }
 void App::splitAtPlayhead() {
     if (busy()) return;
     Lane v = video_, a = audio_;
-    const int lanes = hasSel_ ? selLanes_ : (kVideo | kAudio);
+    int lanes = hasSel_ ? selLanes_ : (kVideo | kAudio);
+    if (!hasSel_ && !selClips_.empty() && !syncMode_) {
+        lanes = 0;
+        for (auto& s : selClips_) lanes |= s.lane;
+    }
     bool any = false;
     if (lanes & kVideo) any |= TL::split(v, playhead_);
     if (lanes & kAudio) any |= TL::split(a, playhead_);
@@ -546,7 +552,35 @@ void App::splitAtPlayhead() {
 }
 
 void App::deleteSelection(bool ripple) {
-    if (!hasSel_ || busy()) return;
+    if (busy()) return;
+    if (!hasSel_ && !selClips_.empty()) {  // clipes selecionados: apaga só eles
+        Lane v = video_, au = audio_;
+        std::vector<LaneClip> sel = selClips_;
+        std::sort(sel.begin(), sel.end(), [](const LaneClip& x, const LaneClip& y) { return x.c.start > y.c.start; });
+        int64_t first = INT64_MAX;
+        for (const LaneClip& s : sel) {
+            Lane& L = s.lane == kVideo ? v : au;
+            auto it = std::find(L.clips.begin(), L.clips.end(), s.c);
+            if (it == L.clips.end()) continue;
+            L.clips.erase(it);
+            if (ripple) TL::erase(L, s.c.start, s.c.end(), true);  // puxa o que vem depois
+            first = std::min(first, s.c.start);
+        }
+        selClips_.clear();
+        syncMode_ = false;
+        if (first == INT64_MAX) return;
+        pushUndo();
+        {
+            std::lock_guard<std::mutex> lk(eng_.mutex());
+            video_ = std::move(v);
+            audio_ = std::move(au);
+        }
+        dirty_ = true;
+        timelineChanged();
+        seek(std::max<int64_t>(0, first));
+        return;
+    }
+    if (!hasSel_) return;
     const int64_t a = std::min(selA_, selB_), b = std::max(selA_, selB_);
     if (b <= a) return;
     Lane v = video_, au = audio_;
@@ -569,7 +603,23 @@ void App::deleteSelection(bool ripple) {
 }
 
 void App::copySelection(bool cut) {
-    if (!hasSel_ || busy()) return;
+    if (busy()) return;
+    if (!hasSel_ && !selClips_.empty()) {  // clipes selecionados: copia o trecho que eles ocupam
+        int64_t a = INT64_MAX, b = INT64_MIN;
+        int lanes = 0;
+        for (auto& s : selClips_) {
+            a = std::min(a, std::max<int64_t>(0, s.c.start));
+            b = std::max(b, s.c.end());
+            lanes |= s.lane;
+        }
+        if (b <= a) return;
+        selClips_.clear();
+        hasSel_ = true;
+        selA_ = a;
+        selB_ = b;
+        selLanes_ = lanes;
+    }
+    if (!hasSel_) return;
     const int64_t a = std::min(selA_, selB_), b = std::max(selA_, selB_);
     if (b <= a) return;
     clip_.video = (selLanes_ & kVideo) ? TL::extract(video_, a, b) : std::vector<Clip>{};
@@ -618,10 +668,53 @@ void App::paste() {
 
 void App::selectAll() {
     if (contentEnd() <= 0) return;
+    selClips_.clear();
     hasSel_ = true;
     selA_ = 0;
     selB_ = contentEnd();
     selLanes_ = kVideo | kAudio;
+}
+
+bool App::isSelected(int lane, const Clip& c) const {
+    for (const LaneClip& s : selClips_)
+        if (s.lane == lane && s.c == c) return true;
+    return false;
+}
+
+// "Mover tudo": seleciona todos os clipes das duas faixas para arrastar juntos, podendo passar antes do 0
+// (o que fica antes do 0 não é apagado, só não aparece na reprodução nem no arquivo exportado).
+void App::toggleSync() {
+    if (busy()) return;
+    syncMode_ = !syncMode_;
+    selClips_.clear();
+    hasSel_ = false;
+    if (syncMode_) {
+        for (const Clip& c : video_.clips) selClips_.push_back({kVideo, c});
+        for (const Clip& c : audio_.clips) selClips_.push_back({kAudio, c});
+        toast("Mover tudo: arraste qualquer clipe para mover vídeo e áudio juntos (pode passar antes do 0). Esc ou M para sair.");
+    }
+}
+
+void App::loadLut() {
+    if (busy()) return;
+    std::wstring f = L"LUT 3D (*.cube)";
+    f.push_back(0);
+    f += L"*.cube";
+    f.push_back(0);
+    f.push_back(0);
+    const std::wstring p = Project::openDialog(hwnd_, f, L"Carregar LUT");
+    ImGui::GetIO().ClearInputKeys();
+    if (p.empty()) return;
+    auto l = std::make_shared<Lut3D>();
+    std::string err;
+    if (!Img::loadCube(p, *l, err)) {
+        toast(err, true);
+        return;
+    }
+    l->name = Media::toUtf8(fs::path(p).filename().wstring());
+    cube_ = l;
+    dirty_ = true;
+    toast("LUT aplicada: " + l->name);
 }
 
 void App::rotate(int delta) {
@@ -825,6 +918,9 @@ void App::clearProject() {
     fpsDen_ = 1;
     rotation_ = 0;
     adjust_ = VideoAdjust{};
+    cube_.reset();
+    syncMode_ = false;
+    selClips_.clear();
     undo_.clear();
     redo_.clear();
     path_.clear();
@@ -875,6 +971,16 @@ void App::doOpenProject() {
     fpsDen_ = pd.fpsDen;
     rotation_ = pd.rotation;
     adjust_ = pd.adjust;
+    if (!pd.lutPath.empty()) {
+        auto l = std::make_shared<Lut3D>();
+        std::string lerr;
+        if (Img::loadCube(pd.lutPath, *l, lerr)) {
+            l->name = Media::toUtf8(fs::path(pd.lutPath).filename().wstring());
+            cube_ = l;
+        } else {
+            toast("LUT do projeto não carregada: " + lerr, true);
+        }
+    }
     setGainDb(pd.gainDb);
     const auto& outs = eng_.outputs();
     for (int i = 0; i < (int)outs.size(); ++i)
@@ -913,6 +1019,7 @@ bool App::saveProject(bool saveAs) {
     pd.rotation = rotation_;
     pd.gainDb = gainDb_;
     pd.adjust = adjust_;
+    if (cube_) pd.lutPath = cube_->path;
     if (outIdx_ >= 0 && outIdx_ < (int)eng_.outputs().size()) pd.outputName = eng_.outputs()[outIdx_].name;
     pd.playhead = playhead_;
     pd.viewStart = viewStart_;
@@ -964,6 +1071,7 @@ void App::startExport() {
     job->audio = audio_;
     job->sources = sources_;
     job->adjust = adjust_;
+    job->cube = cube_;
     job->rotation = rotation_;
     job->width = projW_;
     job->height = projH_;
@@ -1356,7 +1464,11 @@ void App::handleShortcuts() {
     if (pressed(ImGuiKey_Escape)) {
         if (importing_) importCancel_ = true;
         else if (exporting_) exportCancel_ = true;
-        else hasSel_ = false;
+        else {
+            hasSel_ = false;
+            selClips_.clear();
+            syncMode_ = false;
+        }
     }
     if (io.KeyCtrl) {
         if (pressed(ImGuiKey_Z)) io.KeyShift ? redo() : undo();
@@ -1378,6 +1490,7 @@ void App::handleShortcuts() {
     if (pressed(ImGuiKey_Space)) togglePlay();
     if (pressed(ImGuiKey_S)) splitAtPlayhead();
     if (pressed(ImGuiKey_Delete) || pressed(ImGuiKey_Backspace)) deleteSelection(io.KeyShift);
+    if (pressed(ImGuiKey_M)) toggleSync();
     if (pressed(ImGuiKey_Home)) seek(0);
     if (pressed(ImGuiKey_End)) seek(contentEnd());
     if (pressed(ImGuiKey_LeftArrow, true)) io.KeyShift ? seek(playhead_ - kSampleRate) : stepFrames(-1);
@@ -1390,18 +1503,19 @@ void App::updatePreviewTexture() {
         std::swap(frame_, nf);
         previewDirty_ = true;
     }
-    if (!(shownAdjust_ == adjust_)) previewDirty_ = true;
+    if (!(shownAdjust_ == adjust_) || shownCube_ != cube_) previewDirty_ = true;
     if (!previewDirty_ || frame_.black || frame_.w <= 0) return;
     const uint8_t* src = frame_.rgba.data();
-    if (!adjust_.neutral()) {
+    Img::ColorPipe pipe;
+    Img::prepare(adjust_, cube_.get(), pipe);
+    if (Img::active(pipe)) {
         adjusted_ = frame_.rgba;
-        uint8_t lut[256];
-        Img::buildLut(adjust_, lut);
-        Img::applyLut(adjusted_.data(), (size_t)frame_.w * frame_.h, lut);
+        Img::process(adjusted_.data(), (size_t)frame_.w * frame_.h, pipe);
         src = adjusted_.data();
     }
     uploadTexture(previewTex_, src, frame_.w, frame_.h, true);
     shownAdjust_ = adjust_;
+    shownCube_ = cube_;
     previewDirty_ = false;
 }
 
@@ -1490,7 +1604,7 @@ bool App::iconButton(const char* id, const char* icon, ImVec2 pos, ImVec2 size, 
 
 // Controle deslizante dos ajustes de vídeo: zero no meio, preenchimento do zero até o valor.
 bool App::adjustSlider(const char* id, const char* label, float& v, float lo, float hi, float step, const char* fmt,
-                       float width) {
+                       float width, ImU32 grad0, ImU32 grad1) {
     ImGuiIO& io = ImGui::GetIO();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1530,8 +1644,15 @@ bool App::adjustSlider(const char* id, const char* label, float& v, float lo, fl
     // trilho
     const float zx = tx0 + (0.f - lo) / (hi - lo) * (tx1 - tx0), vx = tx0 + (v - lo) / (hi - lo) * (tx1 - tx0);
     dl->AddRectFilled(ImVec2(tx0 - 2 * S, trackY - 2.5f * S), ImVec2(tx1 + 2 * S, trackY + 2.5f * S), C::well, 3 * S);
+    if (grad0) {  // trilho colorido (ex.: azul -> amarelo), mais forte nas pontas
+        const ImVec2 ga(tx0 - 1 * S, trackY - 2 * S), gb(tx1 + 1 * S, trackY + 2 * S);
+        const float mx = (ga.x + gb.x) * 0.5f;
+        const ImU32 c0 = withAlpha(grad0, 0.85f), c1 = withAlpha(grad1, 0.85f), mid = C::well;
+        dl->AddRectFilledMultiColor(ga, ImVec2(mx, gb.y), c0, mid, mid, c0);
+        dl->AddRectFilledMultiColor(ImVec2(mx, ga.y), gb, mid, c1, c1, mid);
+    }
     dl->AddRect(ImVec2(tx0 - 2 * S, trackY - 2.5f * S), ImVec2(tx1 + 2 * S, trackY + 2.5f * S), C::border, 3 * S);
-    if (v != 0.f)
+    if (v != 0.f && !grad0)
         dl->AddRectFilled(ImVec2(std::min(zx, vx), trackY - 2.5f * S), ImVec2(std::max(zx, vx), trackY + 2.5f * S),
                           withAlpha(C::accent, 0.8f), 2 * S);
     dl->AddLine(ImVec2(zx, trackY - 6 * S), ImVec2(zx, trackY + 6 * S), C::faint, 1.f * S);
@@ -1774,8 +1895,18 @@ void App::drawToolbar(ImVec2 a, ImVec2 b) {
     if (btn("redo", ICON_FA_ROTATE_RIGHT, "Refazer (Ctrl+Y)", idle && !redo_.empty())) redo();
     sep();
     if (btn("split", ICON_FA_SCISSORS, "Dividir os clipes no cursor (S)", idle && contentEnd() > 0)) splitAtPlayhead();
-    if (btn("delete", ICON_FA_TRASH_CAN, "Apagar a seleção (Delete)\nShift+Delete: apaga e fecha o buraco", idle && hasSel_))
+    if (btn("delete", ICON_FA_TRASH_CAN, "Apagar a seleção (Delete)\nShift+Delete: apaga e fecha o buraco",
+            idle && (hasSel_ || !selClips_.empty())))
         deleteSelection(ImGui::GetIO().KeyShift);
+    if (btn("sync", ICON_FA_ARROWS_LEFT_RIGHT,
+            "Mover tudo (M)\nSeleciona vídeo e áudio juntos para arrastar sem perder a sincronia,\n"
+            "inclusive para antes do 0 (o que fica antes do 0 não aparece, mas não é apagado)",
+            (idle && contentEnd() > 0) || syncMode_))
+        toggleSync();
+    if (syncMode_) {  // botão ligado: fundo de destaque
+        const ImVec2 pa(x - bs.x - 4 * S, cy - bs.y / 2);
+        ImGui::GetWindowDrawList()->AddRect(pa, ImVec2(pa.x + bs.x, pa.y + bs.y), C::accent, 7 * S, 0, 2 * S);
+    }
     sep();
     if (btn("refresh", ICON_FA_ARROWS_ROTATE, "Atualizar dispositivos de áudio\n(use depois de conectar ou trocar a saída)", true))
         refreshDevices();
@@ -1868,9 +1999,47 @@ void App::drawVideoControls(ImVec2 a, float w, float& y) {
     changed |= adjustSlider("con", ICON_FA_CIRCLE_HALF_STROKE "  Contraste", adjust_.contrast, -100.f, 100.f, 1.f, "%+.0f", w);
     changed |= adjustSlider("sha", ICON_FA_MOON "  Sombras", adjust_.shadows, -100.f, 100.f, 1.f, "%+.0f", w);
     changed |= adjustSlider("hig", ICON_FA_SUN "  Realces", adjust_.highlights, -100.f, 100.f, 1.f, "%+.0f", w);
-    ImGui::EndDisabled();
+    changed |= adjustSlider("sat", ICON_FA_DROPLET "  Saturação", adjust_.saturation, -100.f, 100.f, 1.f, "%+.0f", w);
+    changed |= adjustSlider("tmp", ICON_FA_TEMPERATURE_HALF "  Temperatura", adjust_.temperature, -100.f, 100.f, 1.f, "%+.0f",
+                            w, C::tempCold, C::tempWarm);
+    changed |= adjustSlider("tnt", ICON_FA_PALETTE "  Matiz", adjust_.tint, -100.f, 100.f, 1.f, "%+.0f", w, C::tintGreen,
+                            C::tintMagenta);
     if (changed) dirty_ = true;
-    y = ImGui::GetCursorScreenPos().y;
+    y = ImGui::GetCursorScreenPos().y + 4 * S;
+
+    // LUT 3D: carregar / trocar / remover
+    {
+        const float rowH = 32 * S;
+        const ImVec2 la(x, y), lb(x + w, y + rowH);
+        const float xW = cube_ ? rowH : 0.f;
+        ImGui::SetCursorScreenPos(la);
+        const bool clicked = ImGui::InvisibleButton("##lut", ImVec2(w - xW, rowH));
+        const bool hov = ImGui::IsItemHovered() && hasVideo && !busy();
+        if (ImGui::IsItemHovered())
+            ImGui::SetItemTooltip(cube_ ? "LUT aplicada no vídeo inteiro (antes dos ajustes)\nClique para trocar"
+                                        : "Carregar uma LUT 3D (.cube) para aplicar no vídeo inteiro");
+        if (clicked && hasVideo) loadLut();
+        dl->AddRectFilled(la, lb, hov ? C::panel3 : C::panel2, 8 * S);
+        dl->AddRect(la, lb, cube_ ? withAlpha(C::accent, 0.6f) : C::border, 8 * S);
+        const ImU32 fg = !hasVideo ? C::faint : cube_ ? C::accent : C::text;
+        textCentered(dl, fIcon_, la, ImVec2(la.x + 34 * S, lb.y), fg, ICON_FA_WAND_MAGIC_SPARKLES);
+        const std::string t = cube_ ? "LUT: " + cube_->name : std::string("Carregar LUT (.cube)...");
+        dl->PushClipRect(la, ImVec2(lb.x - xW - 6 * S, lb.y), true);
+        text(dl, fUI_, ImVec2(la.x + 34 * S, la.y + (rowH - fUI_->FontSize) * 0.5f), fg, t.c_str());
+        dl->PopClipRect();
+        if (cube_) {
+            ImGui::SetCursorScreenPos(ImVec2(lb.x - xW, la.y));
+            if (ImGui::InvisibleButton("##lutx", ImVec2(xW, rowH)) && !busy()) {
+                cube_.reset();
+                dirty_ = true;
+            }
+            const bool xh = ImGui::IsItemHovered();
+            if (xh) ImGui::SetItemTooltip("Remover a LUT");
+            textCentered(dl, fIcon_, ImVec2(lb.x - xW, la.y), lb, xh ? C::rec : C::dim, ICON_FA_XMARK);
+        }
+        y += rowH + 6 * S;
+    }
+    ImGui::EndDisabled();
 
     // restaurar
     const char* rl = ICON_FA_ARROW_ROTATE_LEFT "  Restaurar ajustes";
@@ -1893,7 +2062,15 @@ void App::drawSidePanel(ImVec2 a, ImVec2 b) {
     dl->AddRectFilled(a, b, C::panel);
     const float pad = 18 * S, w = (b.x - a.x) - pad * 2;
     const float x = a.x + pad;
-    float y = a.y + 18 * S;
+    // conteúdo mais alto que a janela: o painel rola com a roda do mouse (fora dos controles)
+    static float contentH = 0.f;
+    const float maxScroll = std::max(0.f, contentH - (b.y - a.y));
+    if (ImGui::IsMouseHoveringRect(a, b) && !ImGui::IsAnyItemHovered() && ImGui::GetIO().MouseWheel != 0.f && maxScroll > 0)
+        sideScroll_ -= ImGui::GetIO().MouseWheel * 60 * S;
+    sideScroll_ = std::clamp(sideScroll_, 0.f, maxScroll);
+    dl->PushClipRect(a, b, true);
+    const float y0 = a.y + 18 * S - sideScroll_;
+    float y = y0;
     auto label = [&](const char* s) {
         text(dl, fSmall_, ImVec2(x + 2 * S, y), C::dim, s);
         y += 20 * S;
@@ -1919,7 +2096,15 @@ void App::drawSidePanel(ImVec2 a, ImVec2 b) {
         y += 20 * S;
     }
     y += 8 * S;
-    drawMixer(ImVec2(a.x, y), ImVec2(b.x, b.y - 14 * S));
+    const float mixH = std::max(300 * S, b.y - 14 * S - y);
+    drawMixer(ImVec2(a.x, y), ImVec2(b.x, y + mixH));
+    contentH = (y + mixH + 14 * S) - (y0 - 18 * S);
+    dl->PopClipRect();
+    if (maxScroll > 0) {  // barrinha de rolagem discreta
+        const float H = b.y - a.y, th = std::max(30 * S, H * H / contentH);
+        const float ty = a.y + (H - th) * (sideScroll_ / maxScroll);
+        dl->AddRectFilled(ImVec2(b.x - 5 * S, ty + 2 * S), ImVec2(b.x - 2 * S, ty + th - 2 * S), C::hover, 2 * S);
+    }
 }
 
 void App::drawMixer(ImVec2 a, ImVec2 b) {
@@ -2238,11 +2423,16 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
         return c;
     };
     const bool editing = (drag_ == Drag::Move && dragStarted_) || drag_ == Drag::TrimL || drag_ == Drag::TrimR;
+    auto inGroup = [&](int lane, const Clip& c) {
+        for (const LaneClip& g : dragGroup_)
+            if (g.lane == lane && g.c == c) return true;
+        return false;
+    };
     for (int lane : {kVideo, kAudio}) {
         const Lane& L = lane == kVideo ? video_ : audio_;
         for (int i = 0; i < (int)L.clips.size(); ++i) {
             const Clip& c = L.clips[i];
-            const bool isDragged = editing && ((lane == dragLane_ && i == dragIdx_) || (lane != dragLane_ && i == dragPartner_));
+            const bool isDragged = editing && inGroup(lane, c);
             ImVec2 ca, cb;
             clipRect(c, lane, ca, cb);
             if (cb.x < laneL_ - 10 || ca.x > b.x + 10) continue;
@@ -2251,25 +2441,36 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
                 continue;
             }
             if (isDragged) continue;
+            softShadow(dl, ca, cb, 7 * S, 4 * S, 0.10f, 2 * S);  // sombra suave sob o clipe
+            dl->AddRectFilled(ca, cb, C::panel, 7 * S);
             if (lane == kVideo) drawVideoClip(dl, c, ca, cb, false);
             else drawAudioClip(dl, c, ca, cb, false);
+            if (isSelected(lane, c)) dl->AddRect(ca, cb, C::accentHi, 7 * S, 0, 2.f * S);
         }
     }
     if (editing) {
-        const Clip* o[2] = {nullptr, nullptr};
-        int lanes[2] = {dragLane_, dragLane_ == kVideo ? kAudio : kVideo};
-        o[0] = &dragOrig_;
-        if (dragPartner_ >= 0) o[1] = &dragPartnerOrig_;
-        for (int k = 0; k < 2; ++k) {
-            if (!o[k]) continue;
-            Clip c = edited(*o[k], dragDelta_);
+        for (const LaneClip& g : dragGroup_) {
+            Clip c = edited(g.c, dragDelta_);
             ImVec2 ca, cb;
-            clipRect(c, lanes[k], ca, cb);
-            if (drag_ == Drag::Move) softShadow(dl, ca, cb, 7 * S, 6 * S, 0.12f, 3 * S);
-            if (lanes[k] == kVideo) drawVideoClip(dl, c, ca, cb, false);
+            clipRect(c, g.lane, ca, cb);
+            softShadow(dl, ca, cb, 7 * S, drag_ == Drag::Move ? 7 * S : 4 * S, drag_ == Drag::Move ? 0.16f : 0.10f, 3 * S);
+            dl->AddRectFilled(ca, cb, C::panel, 7 * S);
+            if (g.lane == kVideo) drawVideoClip(dl, c, ca, cb, false);
             else drawAudioClip(dl, c, ca, cb, false);
             dl->AddRect(ca, cb, C::accentHi, 7 * S, 0, 2.f * S);
         }
+    }
+    // modo "mover tudo": marca o 0 (o que for arrastado para antes dele fica escondido)
+    if (syncMode_) {
+        const float zx = (float)tickToX(0.0);
+        if (zx >= laneL_ - 1) dl->AddLine(ImVec2(zx + 1, vLaneY0_), ImVec2(zx + 1, aLaneY1_), C::accent, 2.f * S);
+        for (const Lane* L : {&video_, &audio_})
+            for (const Clip& c : L->clips)
+                if (c.start < 0) {  // aviso discreto de conteúdo escondido antes do 0
+                    const float y0 = L == &video_ ? vLaneY0_ : aLaneY0_;
+                    text(dl, fSmall_, ImVec2(laneL_ + 4 * S, y0 + pad + 22 * S), C::accent, ICON_FA_CHEVRON_LEFT " oculto");
+                    break;
+                }
     }
     if (video_.empty()) textCentered(dl, fUI_, ImVec2(laneL_, vLaneY0_), ImVec2(b.x, vLaneY1_), C::faint, "Faixa de vídeo vazia");
     if (audio_.empty()) textCentered(dl, fUI_, ImVec2(laneL_, aLaneY0_), ImVec2(b.x, aLaneY1_), C::faint, "Faixa de áudio vazia");
@@ -2351,33 +2552,28 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
     const bool idle = !busy();
 
     if (hovLanes && drag_ == Drag::None && idle) {
-        if (edgeIdx >= 0) {
+        if (syncMode_ && hovIdx >= 0) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetItemTooltip("Arraste para mover vídeo e áudio juntos (pode passar antes do 0)");
+        } else if (edgeIdx >= 0 && !syncMode_) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            ImGui::SetItemTooltip("Arraste para aparar o clipe (Alt: só esta faixa)");
+            ImGui::SetItemTooltip("Arraste para aparar o clipe");
         } else if (overHeader) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            ImGui::SetItemTooltip("Clique para selecionar o clipe; arraste para movê-lo\n(Alt: só esta faixa, sem levar o par)");
+            ImGui::SetItemTooltip("Clique para selecionar o clipe (Ctrl+clique: soma à seleção)\nArraste para mover a seleção");
         }
     }
 
-    // parceiro: o clipe da outra faixa que começa e termina junto (vídeo + áudio dele)
-    auto partnerOf = [&](int lane, const Clip& c) {
-        if (io.KeyAlt) return -1;
-        const Lane& O = lane == kVideo ? audio_ : video_;
-        for (int i = 0; i < (int)O.clips.size(); ++i)
-            if (O.clips[i].start == c.start && O.clips[i].len == c.len) return i;
-        return -1;
-    };
     auto buildSnaps = [&] {
         snapPoints_.clear();
         snapPoints_.push_back(0);
         snapPoints_.push_back(playhead_);
         for (int lane : {kVideo, kAudio}) {
             const Lane& L = lane == kVideo ? video_ : audio_;
-            for (int i = 0; i < (int)L.clips.size(); ++i) {
-                if ((lane == dragLane_ && i == dragIdx_) || (lane != dragLane_ && i == dragPartner_)) continue;
-                snapPoints_.push_back(L.clips[i].start);
-                snapPoints_.push_back(L.clips[i].end());
+            for (const Clip& c : L.clips) {
+                if (inGroup(lane, c)) continue;
+                snapPoints_.push_back(c.start);
+                snapPoints_.push_back(c.end());
             }
         }
     };
@@ -2396,25 +2592,49 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
             }
         return best;
     };
+    // grupo que se move junto com o clipe clicado
+    auto buildGroup = [&](int lane, const Clip& c) {
+        dragGroup_.clear();
+        if (syncMode_) {  // tudo
+            for (const Clip& x : video_.clips) dragGroup_.push_back({kVideo, x});
+            for (const Clip& x : audio_.clips) dragGroup_.push_back({kAudio, x});
+        } else if (isSelected(lane, c)) {  // os clipes selecionados (que ainda existem)
+            for (const LaneClip& sc : selClips_) {
+                const Lane& L = sc.lane == kVideo ? video_ : audio_;
+                if (std::find(L.clips.begin(), L.clips.end(), sc.c) != L.clips.end()) dragGroup_.push_back(sc);
+            }
+        } else if (hasSel_ && (selLanes_ & lane) && c.start < std::max(selA_, selB_) && c.end() > std::min(selA_, selB_)) {
+            // clipe dentro da área selecionada: leva todos os clipes tocados pela seleção
+            const int64_t sa = std::min(selA_, selB_), sb = std::max(selA_, selB_);
+            for (int ln : {kVideo, kAudio}) {
+                if (!(selLanes_ & ln)) continue;
+                for (const Clip& x : (ln == kVideo ? video_ : audio_).clips)
+                    if (x.start < sb && x.end() > sa) dragGroup_.push_back({ln, x});
+            }
+        } else {
+            dragGroup_.push_back({lane, c});
+        }
+    };
 
     if (ImGui::IsItemActivated() && idle) {
         dragX0_ = m.x;
         dragDelta_ = 0;
         dragStarted_ = false;
         dragLane_ = hovLane;
-        if (edgeIdx >= 0) {
+        if (syncMode_ && hovIdx >= 0) {
+            drag_ = Drag::Move;
+            dragOrig_ = HL.clips[hovIdx];
+            buildGroup(hovLane, dragOrig_);
+            buildSnaps();
+        } else if (edgeIdx >= 0 && !syncMode_) {
             drag_ = edgeLeft ? Drag::TrimL : Drag::TrimR;
-            dragIdx_ = edgeIdx;
             dragOrig_ = HL.clips[edgeIdx];
-            dragPartner_ = partnerOf(hovLane, dragOrig_);
-            if (dragPartner_ >= 0) dragPartnerOrig_ = (hovLane == kVideo ? audio_ : video_).clips[dragPartner_];
+            dragGroup_ = {{hovLane, dragOrig_}};  // aparar: só o clipe (faixas independentes)
             buildSnaps();
         } else if (overHeader) {
             drag_ = Drag::Move;
-            dragIdx_ = hovIdx;
             dragOrig_ = HL.clips[hovIdx];
-            dragPartner_ = partnerOf(hovLane, dragOrig_);
-            if (dragPartner_ >= 0) dragPartnerOrig_ = (hovLane == kVideo ? audio_ : video_).clips[dragPartner_];
+            buildGroup(hovLane, dragOrig_);
             buildSnaps();
         } else {
             drag_ = Drag::Select;
@@ -2435,30 +2655,33 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
             if (std::fabs(m.x - dragX0_) > 3 * S) dragStarted_ = true;  // abaixo disso é um clique
             int64_t d = snap(raw, {dragOrig_.start, dragOrig_.end()});
-            d = std::max(d, -dragOrig_.start);
-            if (dragPartner_ >= 0) d = std::max(d, -dragPartnerOrig_.start);
+            int64_t minStart = INT64_MAX, maxEnd = INT64_MIN;
+            for (const LaneClip& g : dragGroup_) {
+                minStart = std::min(minStart, g.c.start);
+                maxEnd = std::max(maxEnd, g.c.end());
+            }
+            if (syncMode_) d = std::max(d, std::max<int64_t>(ft, 1) - maxEnd);  // pode passar do 0, mas algo fica visível
+            else d = std::max(d, std::min<int64_t>(0, -minStart));             // normalmente não passa do 0
             dragDelta_ = dragStarted_ ? d : 0;
         } else if (drag_ == Drag::TrimL || drag_ == Drag::TrimR) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
             const bool left = drag_ == Drag::TrimL;
             int64_t d = snap(raw, {left ? dragOrig_.start : dragOrig_.end()});
             const int64_t minLen = std::max<int64_t>(ft, 1);
-            auto limit = [&](const Clip& o, int lane, int idx) {
-                const Lane& L = lane == kVideo ? video_ : audio_;
-                const Source* s = source(o.src);
-                const int64_t srcLen = s ? s->duration : o.in + o.len;
-                if (left) {
-                    const int64_t prevEnd = idx > 0 ? L.clips[idx - 1].end() : 0;
-                    d = std::max({d, -o.in, prevEnd - o.start});  // não passa do começo da mídia nem do clipe anterior
-                    d = std::min(d, o.len - minLen);
-                } else {
-                    const int64_t nextStart = idx + 1 < (int)L.clips.size() ? L.clips[idx + 1].start : INT64_MAX / 4;
-                    d = std::min({d, srcLen - (o.in + o.len), nextStart - o.end()});  // nem do fim da mídia/próximo clipe
-                    d = std::max(d, minLen - o.len);
-                }
-            };
-            limit(dragOrig_, dragLane_, dragIdx_);
-            if (dragPartner_ >= 0) limit(dragPartnerOrig_, dragLane_ == kVideo ? kAudio : kVideo, dragPartner_);
+            const Clip& o = dragOrig_;
+            const Lane& L = dragLane_ == kVideo ? video_ : audio_;
+            const int idx = (int)(std::find(L.clips.begin(), L.clips.end(), o) - L.clips.begin());
+            const Source* src = source(o.src);
+            const int64_t srcLen = src ? src->duration : o.in + o.len;
+            if (left) {
+                const int64_t prevEnd = idx > 0 ? L.clips[idx - 1].end() : (o.start < 0 ? INT64_MIN / 4 : 0);
+                d = std::max({d, -o.in, prevEnd - o.start});  // não passa do começo da mídia nem do clipe anterior
+                d = std::min(d, o.len - minLen);
+            } else {
+                const int64_t nextStart = idx + 1 < (int)L.clips.size() ? L.clips[idx + 1].start : INT64_MAX / 4;
+                d = std::min({d, srcLen - (o.in + o.len), nextStart - o.end()});  // nem do fim da mídia/próximo clipe
+                d = std::max(d, minLen - o.len);
+            }
             dragDelta_ = d;
             dragStarted_ = true;
         } else if (drag_ == Drag::Select) {
@@ -2467,27 +2690,36 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
             if (m.x < laneL_ + 20 * S) viewStart_ = std::max(0.0, viewStart_ - ((laneL_ + 20 * S) - m.x) * tpp_ * 0.5);
             selB_ = xToTick(m.x);
             selLanes_ = selStartLane_ | (m.y < vLaneY1_ + gap * 0.5f ? kVideo : kAudio);
-            if (std::fabs(m.x - dragX0_) > 3 * S) hasSel_ = true;
+            if (std::fabs(m.x - dragX0_) > 3 * S) {
+                hasSel_ = true;
+                if (!syncMode_) selClips_.clear();
+            }
         }
     }
     if (ImGui::IsItemDeactivated() && drag_ != Drag::None) {
-        const int otherLane = dragLane_ == kVideo ? kAudio : kVideo;
         if (drag_ == Drag::Move && !dragStarted_) {
-            // clique na barra do clipe: seleciona o clipe (e o par dele)
-            hasSel_ = true;
-            selA_ = dragOrig_.start;
-            selB_ = dragOrig_.end();
-            selLanes_ = dragLane_ | (dragPartner_ >= 0 ? otherLane : 0);
+            if (!syncMode_) {  // clique na barra do clipe: seleciona só ele (Ctrl: soma/tira da seleção)
+                const LaneClip lc{dragLane_, dragOrig_};
+                if (io.KeyCtrl) {
+                    auto it = std::find_if(selClips_.begin(), selClips_.end(),
+                                           [&](const LaneClip& x) { return x.lane == lc.lane && x.c == lc.c; });
+                    if (it != selClips_.end()) selClips_.erase(it);
+                    else selClips_.push_back(lc);
+                } else {
+                    selClips_ = {lc};
+                }
+                hasSel_ = false;
+            }
         } else if ((drag_ == Drag::Move || drag_ == Drag::TrimL || drag_ == Drag::TrimR) && dragDelta_ != 0) {
             Lane v = video_, au = audio_;
-            Lane& own = dragLane_ == kVideo ? v : au;
-            Lane& oth = dragLane_ == kVideo ? au : v;
-            const Clip c1 = edited(dragOrig_, dragDelta_);
-            const Clip c2 = edited(dragPartnerOrig_, dragDelta_);
-            own.clips.erase(own.clips.begin() + dragIdx_);
-            if (dragPartner_ >= 0) oth.clips.erase(oth.clips.begin() + dragPartner_);
-            TL::overwrite(own, {c1});
-            if (dragPartner_ >= 0) TL::overwrite(oth, {c2});
+            std::vector<LaneClip> moved;
+            for (const LaneClip& g : dragGroup_) {  // tira todos do lugar antigo...
+                Lane& L = g.lane == kVideo ? v : au;
+                auto it = std::find(L.clips.begin(), L.clips.end(), g.c);
+                if (it != L.clips.end()) L.clips.erase(it);
+                moved.push_back({g.lane, edited(g.c, dragDelta_)});
+            }
+            for (const LaneClip& g : moved) TL::overwrite(g.lane == kVideo ? v : au, {g.c});  // ...e põe no novo
             pushUndo();
             {
                 std::lock_guard<std::mutex> lk(eng_.mutex());
@@ -2496,10 +2728,13 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
             }
             dirty_ = true;
             hasSel_ = false;
+            if (syncMode_ || drag_ == Drag::Move) selClips_ = moved;  // a seleção acompanha os clipes movidos
+            else selClips_.clear();
             timelineChanged();
         } else if (drag_ == Drag::Select) {
             if (!hasSel_ || selA_ == selB_) {
                 hasSel_ = false;
+                if (!syncMode_) selClips_.clear();
                 seek(selA_);
             } else {
                 if (selA_ > selB_) std::swap(selA_, selB_);
@@ -2507,7 +2742,7 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
             }
         }
         drag_ = Drag::None;
-        dragIdx_ = dragPartner_ = -1;
+        dragGroup_.clear();
     }
 
     // ---------------- barra de rolagem ----------------
