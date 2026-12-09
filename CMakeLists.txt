@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.21)
 # VersÃ£o do app: aumente a cada alteraÃ§Ã£o (aparece na barra de status e nas propriedades do .exe).
-project(SimpleVideoEditor VERSION 1.1.0 LANGUAGES C CXX RC)
+project(SimpleVideoEditor VERSION 1.4.1 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

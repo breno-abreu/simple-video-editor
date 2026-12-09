@@ -6,6 +6,7 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -135,6 +136,10 @@ private:
     bool iconButton(const char* id, const char* icon, ImVec2 pos, ImVec2 size, const char* tip, int style,
                     bool enabled = true, bool active = false);
     void loadLut();
+    void startLutScan(const std::wstring& folder);
+    void stopLutScan();
+    void updateLutPreviews();
+    void drawLutList(float x, float w, float& y, bool enabled);
     bool isSelected(int lane, const Clip& c) const;
     void toggleSync();
     bool adjustSlider(const char* id, const char* label, float& v, float lo, float hi, float step, const char* fmt,
@@ -221,7 +226,10 @@ private:
     bool previewDirty_ = true;
     VideoAdjust shownAdjust_;
     std::shared_ptr<const Lut3D> shownCube_;
-    float sideScroll_ = 0.f;  // rolagem do painel lateral (janela baixa)
+    float sideScroll_ = 0.f, sideScrollTarget_ = 0.f;  // rolagem suave: posição atual e destino
+    bool sideScrollable_ = false;  // painel rolável: a roda rola o painel em vez de mexer nos sliders
+    ImVec2 faderA_{}, faderB_{};   // área do fader (a roda continua mudando o volume ali)
+    int sideTab_ = 0;         // aba do painel lateral: 0 = vídeo, 1 = áudio  // rolagem do painel lateral (janela baixa)
     std::map<const Source*, Texture> thumbs_;
 
     std::string toastMsg_;
@@ -256,6 +264,29 @@ private:
     std::wstring exportPath_;
     int exportFormat_ = kExportMp4;
     bool exportDialogOpen_ = false;
+
+    // galeria de LUTs: todas as .cube de uma pasta, cada uma aplicada no quadro atual
+    struct LutItem {
+        std::shared_ptr<Lut3D> lut;
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        Texture tex;
+    };
+    std::vector<LutItem> lutItems_;  // protegida por lutMx_ enquanto carrega
+    std::mutex lutMx_;
+    std::thread lutThread_;
+    std::atomic<bool> lutCancel_{false};
+    std::atomic<int> lutTotal_{0}, lutDone_{0};
+    std::vector<uint8_t> lutBase_;   // quadro atual reduzido (já girado) usado nas prévias
+    int lutBaseW_ = 0, lutBaseH_ = 0;
+    Texture lutBaseTex_;             // prévia "sem LUT"
+    std::wstring lutFolder_;
+    std::string lutFolderName_;
+    std::string lutPreviewKey_;      // estado usado nas miniaturas atuais (refaz quando muda)
+    double lutPreviewT_ = -1.0;
+    uint64_t frameGen_ = 0;          // conta os quadros novos do preview
+    bool lutHoverOn_ = false;        // mouse sobre uma LUT da lista: o preview mostra ela (sem aplicar)
+    std::shared_ptr<const Lut3D> lutHover_;
 
     PendingAction pending_ = PendingAction::None;
     std::string projectName_ = "Sem título";

@@ -31,6 +31,8 @@ bool load(const std::wstring& path, ProjectData& p, std::string& err);
 std::wstring openDialog(HWND owner, const std::wstring& filter, const wchar_t* title = nullptr);
 std::vector<std::wstring> openMultiDialog(HWND owner, const std::wstring& filter, const wchar_t* title = nullptr);
 std::wstring saveDialog(HWND owner, const std::wstring& filter, const wchar_t* defExt, const std::wstring& initialName);
+// Escolha de pasta (janela moderna do Windows). 'start' = pasta inicial (pode ser vazia).
+std::wstring folderDialog(HWND owner, const wchar_t* title, const std::wstring& start);
 
 // Filtro com todos os formatos de mídia aceitos.
 std::wstring mediaFilter();

@@ -261,6 +261,7 @@ bool App::init(HWND hwnd, float dpiScale, ID3D11Device* dev, ID3D11DeviceContext
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     loadSettings();
+    if (!lutFolder_.empty()) startLutScan(lutFolder_);  // volta com a última pasta de LUTs
     if (!loadFonts()) toast("Não foi possível carregar as fontes embutidas \xE2\x80\x94 usando fonte padrão.", true);
     setupStyle();
     applyColors();
@@ -289,6 +290,7 @@ void App::shutdown() {
     exportCancel_ = true;
     if (importThread_.joinable()) importThread_.join();
     if (exportThread_.joinable()) exportThread_.join();
+    stopLutScan();
     preview_.stop();
     eng_.shutdown();
     previewTex_.release();
@@ -419,6 +421,8 @@ void App::loadSettings() {
         const char* v = line.c_str() + eq + 1;
         if (k == "timelineHeight") timelineH_ = std::clamp(std::strtof(v, nullptr), kTimelineMinH, 2000.f);
         else if (k == "exportFormat") exportFormat_ = std::clamp(std::atoi(v), 0, 1);
+        else if (k == "sideTab") sideTab_ = std::clamp(std::atoi(v), 0, 1);
+        else if (k == "lutFolder") lutFolder_ = Media::fromUtf8(v);
     }
 }
 
@@ -428,7 +432,9 @@ void App::saveSettings() {
     fs::create_directories(p.parent_path(), ec);
     std::ofstream f(p);
     f << "timelineHeight=" << timelineH_ << "\n"
-      << "exportFormat=" << exportFormat_ << "\n";
+      << "exportFormat=" << exportFormat_ << "\n"
+      << "sideTab=" << sideTab_ << "\n"
+      << "lutFolder=" << Media::toUtf8(lutFolder_) << "\n";
 }
 
 // ============================================================================
@@ -695,26 +701,198 @@ void App::toggleSync() {
     }
 }
 
+// Escolhe a pasta de LUTs; a lista aparece no painel lateral, cada uma com uma prévia do quadro atual.
 void App::loadLut() {
     if (busy()) return;
-    std::wstring f = L"LUT 3D (*.cube)";
-    f.push_back(0);
-    f += L"*.cube";
-    f.push_back(0);
-    f.push_back(0);
-    const std::wstring p = Project::openDialog(hwnd_, f, L"Carregar LUT");
+    const std::wstring dir = Project::folderDialog(hwnd_, L"Escolha a pasta com as LUTs (.cube)", lutFolder_);
     ImGui::GetIO().ClearInputKeys();
-    if (p.empty()) return;
-    auto l = std::make_shared<Lut3D>();
-    std::string err;
-    if (!Img::loadCube(p, *l, err)) {
-        toast(err, true);
+    if (dir.empty()) return;
+    lutFolder_ = dir;
+    saveSettings();
+    startLutScan(dir);
+}
+
+void App::stopLutScan() {
+    lutCancel_ = true;
+    if (lutThread_.joinable()) lutThread_.join();
+    lutCancel_ = false;
+    std::lock_guard<std::mutex> lk(lutMx_);
+    for (LutItem& it : lutItems_) it.tex.release();
+    lutItems_.clear();
+    lutBaseTex_.release();
+    lutPreviewKey_.clear();
+}
+
+// Lê as .cube da pasta em segundo plano (as prévias são feitas depois, na thread da interface).
+void App::startLutScan(const std::wstring& folder) {
+    stopLutScan();
+    lutFolderName_ = Media::toUtf8(fs::path(folder).filename().wstring());
+    if (lutFolderName_.empty()) lutFolderName_ = Media::toUtf8(folder);
+    std::vector<std::wstring> files;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(folder, ec)) {
+        std::wstring ext = e.path().extension().wstring();
+        for (auto& c : ext) c = (wchar_t)towlower(c);
+        if (e.is_regular_file(ec) && ext == L".cube") files.push_back(e.path().wstring());
+    }
+    std::sort(files.begin(), files.end(), [](const std::wstring& x, const std::wstring& y) {
+        return _wcsicmp(fs::path(x).filename().c_str(), fs::path(y).filename().c_str()) < 0;
+    });
+    lutTotal_ = (int)files.size();
+    lutDone_ = 0;
+    lutThread_ = std::thread([this, files] {
+        for (const std::wstring& f : files) {
+            if (lutCancel_) return;
+            auto l = std::make_shared<Lut3D>();
+            std::string err;
+            if (Img::loadCube(f, *l, err)) {
+                l->name = Media::toUtf8(fs::path(f).filename().wstring());
+                LutItem it;
+                it.lut = l;
+                std::lock_guard<std::mutex> lk(lutMx_);
+                lutItems_.push_back(std::move(it));
+            }
+            ++lutDone_;
+        }
+    });
+}
+
+// Refaz as miniaturas das LUTs quando o quadro, os ajustes ou a rotação mudam (no máximo ~4x por segundo).
+void App::updateLutPreviews() {
+    if (lutFolder_.empty()) return;
+    std::lock_guard<std::mutex> lk(lutMx_);
+    char key[160];
+    snprintf(key, sizeof key, "%llu|%d|%zu|%g %g %g %g %g %g %g", (unsigned long long)frameGen_, rotation_, lutItems_.size(),
+             adjust_.exposure, adjust_.contrast, adjust_.shadows, adjust_.highlights, adjust_.saturation, adjust_.temperature,
+             adjust_.tint);
+    if (lutPreviewKey_ == key || time_ - lutPreviewT_ < 0.25) return;
+    lutPreviewKey_ = key;
+    lutPreviewT_ = time_;
+    if (frame_.black || frame_.w <= 0 || frame_.h <= 0) {
+        lutBase_.clear();
+        lutBaseW_ = lutBaseH_ = 0;
         return;
     }
-    l->name = Media::toUtf8(fs::path(p).filename().wstring());
-    cube_ = l;
-    dirty_ = true;
-    toast("LUT aplicada: " + l->name);
+    // quadro reduzido (média da área), girado como no preview
+    const int maxSide = (int)(96 * S);
+    const double k = std::min(1.0, (double)maxSide / std::max(frame_.w, frame_.h));
+    const int w = std::max(2, (int)(frame_.w * k)), h = std::max(2, (int)(frame_.h * k));
+    std::vector<uint8_t> reduced((size_t)w * h * 4);
+    for (int y = 0; y < h; ++y) {
+        const int y0 = y * frame_.h / h, y1 = std::max(y0 + 1, (y + 1) * frame_.h / h);
+        for (int x = 0; x < w; ++x) {
+            const int x0 = x * frame_.w / w, x1 = std::max(x0 + 1, (x + 1) * frame_.w / w);
+            unsigned sum[4] = {0, 0, 0, 0}, n = 0;
+            for (int yy = y0; yy < y1; ++yy)
+                for (int xx = x0; xx < x1; ++xx, ++n) {
+                    const uint8_t* p = &frame_.rgba[((size_t)yy * frame_.w + xx) * 4];
+                    for (int c = 0; c < 4; ++c) sum[c] += p[c];
+                }
+            for (int c = 0; c < 4; ++c) reduced[((size_t)y * w + x) * 4 + c] = (uint8_t)(sum[c] / n);
+        }
+    }
+    Img::rotate(reduced.data(), w, h, rotation_, lutBase_, lutBaseW_, lutBaseH_);
+    std::vector<uint8_t> img;
+    Img::ColorPipe pipe;
+    for (int i = -1; i < (int)lutItems_.size(); ++i) {  // -1 = sem LUT
+        img = lutBase_;
+        Img::prepare(adjust_, i < 0 ? nullptr : lutItems_[i].lut.get(), pipe);
+        if (Img::active(pipe)) Img::process(img.data(), img.size() / 4, pipe);
+        uploadTexture(i < 0 ? lutBaseTex_ : lutItems_[i].tex, img.data(), lutBaseW_, lutBaseH_, false);
+    }
+}
+
+// Seção "LUT" do painel de vídeo: pasta + lista (Sem LUT e cada .cube), clique aplica.
+void App::drawLutList(float x, float w, float& y, bool enabled) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    text(dl, fSmall_, ImVec2(x + 2 * S, y), C::dim, "LUT");
+    y += 20 * S;
+    // pasta
+    {
+        const float rowH = 34 * S;
+        const ImVec2 la(x, y), lb(x + w, y + rowH);
+        ImGui::SetCursorScreenPos(la);
+        const bool clicked = ImGui::InvisibleButton("##lutdir", ImVec2(w, rowH));
+        const bool hov = ImGui::IsItemHovered() && enabled;
+        if (ImGui::IsItemHovered())
+            ImGui::SetItemTooltip(lutFolder_.empty() ? "Escolha a pasta com as suas LUTs (.cube)"
+                                                     : "%s\nClique para escolher outra pasta", Media::toUtf8(lutFolder_).c_str());
+        if (clicked && enabled) loadLut();
+        dl->AddRectFilled(la, lb, hov ? C::panel3 : C::panel2, 8 * S);
+        dl->AddRect(la, lb, C::border, 8 * S);
+        const ImU32 fg = enabled ? C::text : C::faint;
+        textCentered(dl, fIcon_, la, ImVec2(la.x + 34 * S, lb.y), fg, ICON_FA_FOLDER_OPEN);
+        std::string t = lutFolder_.empty() ? std::string("Escolher pasta de LUTs...") : lutFolderName_;
+        const int total = lutTotal_, done = lutDone_;
+        if (!lutFolder_.empty() && done < total) t += "  (lendo " + std::to_string(done) + "/" + std::to_string(total) + ")";
+        dl->PushClipRect(la, ImVec2(lb.x - 8 * S, lb.y), true);
+        text(dl, fUI_, ImVec2(la.x + 34 * S, la.y + (rowH - fUI_->FontSize) * 0.5f), fg, t.c_str());
+        dl->PopClipRect();
+        y += rowH + 8 * S;
+    }
+    if (lutFolder_.empty()) return;
+
+    updateLutPreviews();
+    std::lock_guard<std::mutex> lk(lutMx_);
+    const float rowH = 46 * S, thW = 64 * S, thH = 36 * S;
+    const std::wstring activePath = cube_ ? cube_->path : std::wstring();
+    auto row = [&](int i, const char* name, const Texture& tex, bool active) {
+        const ImVec2 ra(x, y), rb(x + w, y + rowH);
+        ImGui::SetCursorScreenPos(ra);
+        ImGui::PushID(i);
+        const bool clicked = ImGui::InvisibleButton("##lutrow", ImVec2(w, rowH));
+        const bool hov = ImGui::IsItemHovered() && enabled;
+        if (ImGui::IsItemHovered() && i >= 0)
+            ImGui::SetItemTooltip("%s\nPasse o mouse para ver no preview; clique para usar", name);
+        ImGui::PopID();
+        if (hov) {  // prévia ao passar o mouse
+            lutHoverOn_ = true;
+            lutHover_ = i < 0 ? nullptr : lutItems_[i].lut;
+        }
+        if (clicked && enabled && !active) {
+            cube_ = i < 0 ? nullptr : lutItems_[i].lut;
+            dirty_ = true;
+        }
+        if (active) dl->AddRectFilled(ra, rb, withAlpha(C::accent, 0.10f), 8 * S);
+        else if (hov) dl->AddRectFilled(ra, rb, C::panel3, 8 * S);
+        if (active) dl->AddRect(ra, rb, withAlpha(C::accent, 0.7f), 8 * S, 0, 1.5f * S);
+        const ImVec2 ta(ra.x + 5 * S, ra.y + (rowH - thH) * 0.5f), tb(ta.x + thW, ta.y + thH);
+        dl->AddRectFilled(ta, tb, C::screen, 4 * S);
+        if (tex.srv) {
+            int fx, fy, fw, fh;
+            Img::fit(tex.w, tex.h, (int)thW, (int)thH, fx, fy, fw, fh);
+            dl->AddImageRounded(tex.id(), ImVec2(ta.x + fx, ta.y + fy), ImVec2(ta.x + fx + fw, ta.y + fy + fh), ImVec2(0, 0),
+                                ImVec2(1, 1), enabled ? C::white : withAlpha(C::white, 0.5f), 3 * S);
+        }
+        const ImU32 fg = !enabled ? C::faint : active ? C::accent : C::text;
+        dl->PushClipRect(ImVec2(tb.x + 10 * S, ra.y), ImVec2(rb.x - (active ? 28 : 8) * S, rb.y), true);
+        text(dl, active ? fBold_ : fUI_, ImVec2(tb.x + 12 * S, ra.y + (rowH - fUI_->FontSize) * 0.5f), fg, name);
+        dl->PopClipRect();
+        if (active) textCentered(dl, fSmall_, ImVec2(rb.x - 28 * S, ra.y), ImVec2(rb.x - 6 * S, rb.y), C::accent, ICON_FA_CHECK);
+        y += rowH + 2 * S;
+    };
+    row(-1, "Sem LUT", lutBaseTex_, !cube_);
+    bool activeListed = !cube_;
+    for (int i = 0; i < (int)lutItems_.size(); ++i) {
+        const LutItem& it = lutItems_[i];
+        const bool active = cube_ && it.lut->path == activePath;
+        activeListed |= active;
+        std::string name = it.lut->name;
+        if (name.size() > 5) name.resize(name.size() - 5);  // sem ".cube"
+        row(i, name.c_str(), it.tex, active);
+    }
+    if (cube_ && !activeListed) {  // LUT do projeto que não está nesta pasta
+        const std::string t = "Em uso: " + cube_->name + " (outra pasta)";
+        dl->PushClipRect(ImVec2(x, y), ImVec2(x + w, y + 20 * S), true);
+        text(dl, fSmall_, ImVec2(x + 4 * S, y + 2 * S), C::accent, t.c_str());
+        dl->PopClipRect();
+        y += 22 * S;
+    }
+    if (lutDone_ >= lutTotal_ && lutItems_.empty()) {
+        text(dl, fSmall_, ImVec2(x + 4 * S, y + 2 * S), C::dim,
+             lutTotal_ == 0 ? "Nenhum arquivo .cube nesta pasta." : "Nenhuma LUT desta pasta pôde ser lida.");
+        y += 22 * S;
+    }
 }
 
 void App::rotate(int delta) {
@@ -1502,12 +1680,14 @@ void App::updatePreviewTexture() {
     if (preview_.takeFrame(nf)) {
         std::swap(frame_, nf);
         previewDirty_ = true;
+        ++frameGen_;
     }
-    if (!(shownAdjust_ == adjust_) || shownCube_ != cube_) previewDirty_ = true;
+    const std::shared_ptr<const Lut3D> cube = lutHoverOn_ ? lutHover_ : cube_;  // passar o mouse na lista = prévia
+    if (!(shownAdjust_ == adjust_) || shownCube_ != cube) previewDirty_ = true;
     if (!previewDirty_ || frame_.black || frame_.w <= 0) return;
     const uint8_t* src = frame_.rgba.data();
     Img::ColorPipe pipe;
-    Img::prepare(adjust_, cube_.get(), pipe);
+    Img::prepare(adjust_, cube.get(), pipe);
     if (Img::active(pipe)) {
         adjusted_ = frame_.rgba;
         Img::process(adjusted_.data(), (size_t)frame_.w * frame_.h, pipe);
@@ -1515,7 +1695,7 @@ void App::updatePreviewTexture() {
     }
     uploadTexture(previewTex_, src, frame_.w, frame_.h, true);
     shownAdjust_ = adjust_;
-    shownCube_ = cube_;
+    shownCube_ = cube;
     previewDirty_ = false;
 }
 
@@ -1622,7 +1802,7 @@ bool App::adjustSlider(const char* id, const char* label, float& v, float lo, fl
         else v = valAt(io.MousePos.x);
     }
     if (hov && ImGui::IsMouseDoubleClicked(0)) v = 0.f;
-    if (hov && io.MouseWheel != 0.f) v += io.MouseWheel * step;
+    if (hov && io.MouseWheel != 0.f && !sideScrollable_) v += io.MouseWheel * step;  // painel rolável: a roda rola
     v = std::clamp(v, lo, hi);
     if (std::fabs(v) < step * 0.25f) v = 0.f;
     if (hov || act) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -1809,6 +1989,8 @@ void App::drawFader(ImVec2 p, ImVec2 size) {
 
     ImGui::SetCursorScreenPos(p);
     ImGui::InvisibleButton("##fader", size);
+    faderA_ = p;
+    faderB_ = ImVec2(p.x + size.x, p.y + size.y);
     bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
     float pos = faderDbToPos(gainDb_);
     float ky = bot - pos * travel;
@@ -2007,38 +2189,6 @@ void App::drawVideoControls(ImVec2 a, float w, float& y) {
     if (changed) dirty_ = true;
     y = ImGui::GetCursorScreenPos().y + 4 * S;
 
-    // LUT 3D: carregar / trocar / remover
-    {
-        const float rowH = 32 * S;
-        const ImVec2 la(x, y), lb(x + w, y + rowH);
-        const float xW = cube_ ? rowH : 0.f;
-        ImGui::SetCursorScreenPos(la);
-        const bool clicked = ImGui::InvisibleButton("##lut", ImVec2(w - xW, rowH));
-        const bool hov = ImGui::IsItemHovered() && hasVideo && !busy();
-        if (ImGui::IsItemHovered())
-            ImGui::SetItemTooltip(cube_ ? "LUT aplicada no vídeo inteiro (antes dos ajustes)\nClique para trocar"
-                                        : "Carregar uma LUT 3D (.cube) para aplicar no vídeo inteiro");
-        if (clicked && hasVideo) loadLut();
-        dl->AddRectFilled(la, lb, hov ? C::panel3 : C::panel2, 8 * S);
-        dl->AddRect(la, lb, cube_ ? withAlpha(C::accent, 0.6f) : C::border, 8 * S);
-        const ImU32 fg = !hasVideo ? C::faint : cube_ ? C::accent : C::text;
-        textCentered(dl, fIcon_, la, ImVec2(la.x + 34 * S, lb.y), fg, ICON_FA_WAND_MAGIC_SPARKLES);
-        const std::string t = cube_ ? "LUT: " + cube_->name : std::string("Carregar LUT (.cube)...");
-        dl->PushClipRect(la, ImVec2(lb.x - xW - 6 * S, lb.y), true);
-        text(dl, fUI_, ImVec2(la.x + 34 * S, la.y + (rowH - fUI_->FontSize) * 0.5f), fg, t.c_str());
-        dl->PopClipRect();
-        if (cube_) {
-            ImGui::SetCursorScreenPos(ImVec2(lb.x - xW, la.y));
-            if (ImGui::InvisibleButton("##lutx", ImVec2(xW, rowH)) && !busy()) {
-                cube_.reset();
-                dirty_ = true;
-            }
-            const bool xh = ImGui::IsItemHovered();
-            if (xh) ImGui::SetItemTooltip("Remover a LUT");
-            textCentered(dl, fIcon_, ImVec2(lb.x - xW, la.y), lb, xh ? C::rec : C::dim, ICON_FA_XMARK);
-        }
-        y += rowH + 6 * S;
-    }
     ImGui::EndDisabled();
 
     // restaurar
@@ -2054,21 +2204,88 @@ void App::drawVideoControls(ImVec2 a, float w, float& y) {
     const bool rh = ImGui::IsItemHovered() && canReset;
     if (rh) dl->AddRectFilled(ra, rb, C::panel3, 6 * S);
     textCentered(dl, fSmall_, ra, rb, canReset ? (rh ? C::accent : C::dim) : C::faint, rl);
-    y += 20 * S;
+    y += 26 * S;
+    drawLutList(x, w, y, hasVideo && !busy());
 }
 
 void App::drawSidePanel(ImVec2 a, ImVec2 b) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    lutHoverOn_ = false;  // refeito a cada quadro pela lista de LUTs
+    lutHover_.reset();
     dl->AddRectFilled(a, b, C::panel);
     const float pad = 18 * S, w = (b.x - a.x) - pad * 2;
     const float x = a.x + pad;
-    // conteúdo mais alto que a janela: o painel rola com a roda do mouse (fora dos controles)
+
+    // abas: Vídeo | Áudio (controle segmentado, fixo no topo)
+    {
+        const float tabH = 36 * S;
+        const ImVec2 ta(x, a.y + 14 * S), tb(x + w, a.y + 14 * S + tabH);
+        dl->AddRectFilled(ta, tb, C::well, 10 * S);
+        dl->AddRect(ta, tb, C::border, 10 * S);
+        const char* names[2] = {ICON_FA_FILM "   Vídeo", ICON_FA_VOLUME_HIGH "   Áudio"};
+        const float hw = (w - 6 * S) * 0.5f;
+        for (int i = 0; i < 2; ++i) {
+            const ImVec2 pa(ta.x + 3 * S + i * hw, ta.y + 3 * S), pb(pa.x + hw, tb.y - 3 * S);
+            ImGui::SetCursorScreenPos(pa);
+            ImGui::PushID(i);
+            if (ImGui::InvisibleButton("##tab", ImVec2(pb.x - pa.x, pb.y - pa.y)) && sideTab_ != i) {
+                sideTab_ = i;
+                sideScroll_ = sideScrollTarget_ = 0.f;
+                saveSettings();
+            }
+            const bool hov = ImGui::IsItemHovered();
+            ImGui::PopID();
+            const bool sel = sideTab_ == i;
+            if (sel) {
+                softShadow(dl, pa, pb, 8 * S, 3 * S, 0.10f, 1 * S);
+                dl->AddRectFilled(pa, pb, C::panel, 8 * S);
+            } else if (hov) {
+                dl->AddRectFilled(pa, pb, C::panel3, 8 * S);
+            }
+            textCentered(dl, fBold_, pa, pb, sel ? C::accent : hov ? C::text : C::dim, names[i]);
+        }
+        a.y = tb.y + 6 * S;  // o conteúdo da aba começa abaixo das abas
+        dl->AddLine(ImVec2(a.x, a.y), ImVec2(b.x, a.y), C::border);
+    }
+
+    // conteúdo mais alto que a janela: o painel rola (roda do mouse em qualquer ponto, suave, barra arrastável)
     static float contentH = 0.f;
-    const float maxScroll = std::max(0.f, contentH - (b.y - a.y));
-    if (ImGui::IsMouseHoveringRect(a, b) && !ImGui::IsAnyItemHovered() && ImGui::GetIO().MouseWheel != 0.f && maxScroll > 0)
-        sideScroll_ -= ImGui::GetIO().MouseWheel * 60 * S;
-    sideScroll_ = std::clamp(sideScroll_, 0.f, maxScroll);
-    dl->PushClipRect(a, b, true);
+    ImGuiIO& io = ImGui::GetIO();
+    const float viewH = b.y - a.y;
+    const float maxScroll = std::max(0.f, contentH - viewH);
+    sideScrollable_ = maxScroll > 0.f;
+    const ImVec2 m = io.MousePos;
+    if (sideTab_ != 1) faderA_ = faderB_ = ImVec2(0, 0);  // o fader só existe na aba de áudio
+    const bool overFader = m.x >= faderA_.x && m.x <= faderB_.x && m.y >= faderA_.y && m.y <= faderB_.y;
+    if (ImGui::IsMouseHoveringRect(a, b) && io.MouseWheel != 0.f && sideScrollable_ && !overFader &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId))
+        sideScrollTarget_ -= io.MouseWheel * 90 * S;
+    // barra de rolagem (arrastável)
+    const float sbW = 8 * S, thH = sideScrollable_ ? std::max(36 * S, viewH * viewH / std::max(contentH, 1.f)) : viewH;
+    bool sbHot = false;
+    if (sideScrollable_) {
+        ImGui::SetCursorScreenPos(ImVec2(b.x - sbW - 2 * S, a.y));
+        ImGui::InvisibleButton("##sidescroll", ImVec2(sbW + 2 * S, viewH));
+        static float grabOff = 0.f;
+        const float ty = a.y + (viewH - thH) * (sideScroll_ / maxScroll);
+        if (ImGui::IsItemActivated()) grabOff = (m.y >= ty && m.y <= ty + thH) ? m.y - ty : thH * 0.5f;
+        if (ImGui::IsItemActive()) {
+            sideScrollTarget_ = (m.y - grabOff - a.y) / std::max(1.f, viewH - thH) * maxScroll;
+            sideScroll_ = std::clamp(sideScrollTarget_, 0.f, maxScroll);  // arrastando: sem atraso
+        }
+        sbHot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+    }
+    sideScrollTarget_ = std::clamp(sideScrollTarget_, 0.f, maxScroll);
+    sideScroll_ += (sideScrollTarget_ - sideScroll_) * std::min(1.f, io.DeltaTime * 16.f);
+    if (std::fabs(sideScrollTarget_ - sideScroll_) < 0.5f) sideScroll_ = sideScrollTarget_;
+    auto drawScrollbar = [&] {
+        if (!sideScrollable_) return;
+        const float ty = a.y + (viewH - thH) * (sideScroll_ / maxScroll);
+        const float bx = sbHot ? b.x - sbW : b.x - 6 * S;
+        dl->AddRectFilled(ImVec2(bx, ty + 3 * S), ImVec2(b.x - 2 * S, ty + thH - 3 * S), sbHot ? C::faint : C::hover, 3 * S);
+    };
+    // recorte também para o mouse: controles rolados para fora da área não recebem cliques
+    ImGui::PushClipRect(a, ImVec2(b.x - (sideScrollable_ ? sbW + 2 * S : 0.f), b.y), true);
     const float y0 = a.y + 18 * S - sideScroll_;
     float y = y0;
     auto label = [&](const char* s) {
@@ -2076,13 +2293,16 @@ void App::drawSidePanel(ImVec2 a, ImVec2 b) {
         y += 20 * S;
     };
 
-    label("VÍDEO");
-    drawVideoControls(ImVec2(x, y), w, y);
-    y += 4 * S;
-    dl->AddLine(ImVec2(x, y), ImVec2(x + w, y), C::border);
-    y += 12 * S;
+    if (sideTab_ == 0) {
+        label("ORIENTAÇÃO E COR");
+        drawVideoControls(ImVec2(x, y), w, y);
+        contentH = (y + 14 * S) - (y0 - 18 * S);
+        ImGui::PopClipRect();
+        drawScrollbar();
+        return;
+    }
 
-    label("ÁUDIO  \xE2\x80\xA2  SAÍDA (MONITOR)");
+    label("SAÍDA (MONITOR)");
     ImGui::SetCursorScreenPos(ImVec2(x, y));
     int chosen = -1;
     if (deviceCombo("##output", ICON_FA_HEADPHONES, eng_.outputs(), outIdx_, w, chosen)) selectOutput(chosen);
@@ -2095,16 +2315,14 @@ void App::drawSidePanel(ImVec2 a, ImVec2 b) {
         if (ImGui::IsMouseHoveringRect(ImVec2(x, y), ImVec2(x + w, y + 18 * S))) ImGui::SetTooltip("%s", outputErr_.c_str());
         y += 20 * S;
     }
-    y += 8 * S;
+    y += 12 * S;
+    label("VOLUME GERAL");
+    y += 4 * S;
     const float mixH = std::max(300 * S, b.y - 14 * S - y);
     drawMixer(ImVec2(a.x, y), ImVec2(b.x, y + mixH));
     contentH = (y + mixH + 14 * S) - (y0 - 18 * S);
-    dl->PopClipRect();
-    if (maxScroll > 0) {  // barrinha de rolagem discreta
-        const float H = b.y - a.y, th = std::max(30 * S, H * H / contentH);
-        const float ty = a.y + (H - th) * (sideScroll_ / maxScroll);
-        dl->AddRectFilled(ImVec2(b.x - 5 * S, ty + 2 * S), ImVec2(b.x - 2 * S, ty + th - 2 * S), C::hover, 2 * S);
-    }
+    ImGui::PopClipRect();
+    drawScrollbar();
 }
 
 void App::drawMixer(ImVec2 a, ImVec2 b) {
@@ -2198,7 +2416,7 @@ void App::drawPreview(ImVec2 a, ImVec2 b) {
             dl->AddLine(ImVec2(ib.x, y), ImVec2(ib.x, e), dc, 1.5f * S);
         }
         const ImVec2 c((ia.x + ib.x) * 0.5f, (ia.y + ib.y) * 0.5f - 24 * S);
-        textCentered(dl, fIconXL_, ImVec2(c.x - 30, c.y - 30), ImVec2(c.x + 30, c.y + 30), C::accent, ICON_FA_FILM);
+        textCentered(dl, fIconXL_, ImVec2(c.x - 30, c.y - 30), ImVec2(c.x + 30, c.y + 30), C::text, ICON_FA_FILM);
         const char* l1 = "Arraste vídeos para cá ou clique para importar";
         const ImVec2 s1 = textSize(fBold_, l1);
         text(dl, fBold_, ImVec2(c.x - s1.x * 0.5f, c.y + 54 * S), C::text, l1);
@@ -2358,8 +2576,7 @@ void App::drawTimeline(ImVec2 a, ImVec2 b) {
         dl->AddRectFilled(ImVec2(a.x, y0), ImVec2(laneL_, y1), C::panel2);
         dl->AddLine(ImVec2(laneL_, y0), ImVec2(laneL_, y1), C::border);
         const ImVec2 ia(a.x + 9 * S, (y0 + y1) * 0.5f - 14 * S), ib(ia.x + 28 * S, ia.y + 28 * S);
-        const ImU32 col = l == 0 ? C::accent : C::teal;
-        textCentered(dl, fIcon_, ia, ib, col, l == 0 ? ICON_FA_FILM : ICON_FA_VOLUME_HIGH);
+        textCentered(dl, fIcon_, ia, ib, C::text, l == 0 ? ICON_FA_FILM : ICON_FA_VOLUME_HIGH);
         if (ImGui::IsMouseHoveringRect(ImVec2(a.x, y0), ImVec2(laneL_, y1)))
             ImGui::SetTooltip(l == 0 ? "Faixa de vídeo" : "Faixa de áudio");
     }

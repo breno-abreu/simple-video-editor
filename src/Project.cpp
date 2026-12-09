@@ -1,8 +1,11 @@
 #include "Project.h"
 
 #include <commdlg.h>
+#include <shobjidl.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -102,6 +105,61 @@ bool load(const std::wstring& path, ProjectData& p, std::string& err) {
     p.rotation = ((p.rotation / 90 * 90) % 360 + 360) % 360;
     if (p.fpsNum <= 0 || p.fpsDen <= 0) p.fpsNum = 30, p.fpsDen = 1;
     return true;
+}
+
+// A janela de pastas (IFileOpenDialog) precisa de COM em modo STA; a thread principal já está em modo MTA
+// (o miniaudio inicializa assim), e nela a janela trava. Por isso ela roda numa thread própria, e a thread
+// principal continua tratando as mensagens da janela do app enquanto espera.
+std::wstring folderDialog(HWND owner, const wchar_t* title, const std::wstring& start) {
+    std::wstring result;
+    std::atomic<bool> done{false};
+    const std::wstring t = title ? title : L"";
+    std::thread th([&] {
+        if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
+            IFileOpenDialog* dlg = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+                DWORD opts = 0;
+                dlg->GetOptions(&opts);
+                dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+                if (!t.empty()) dlg->SetTitle(t.c_str());
+                if (!start.empty()) {
+                    IShellItem* si = nullptr;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(&si)))) {
+                        dlg->SetFolder(si);
+                        si->Release();
+                    }
+                }
+                if (SUCCEEDED(dlg->Show(owner))) {
+                    IShellItem* item = nullptr;
+                    if (SUCCEEDED(dlg->GetResult(&item))) {
+                        PWSTR p = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                            result = p;
+                            CoTaskMemFree(p);
+                        }
+                        item->Release();
+                    }
+                }
+                dlg->Release();
+            }
+            CoUninitialize();
+        }
+        done = true;
+    });
+    while (!done) {  // mantém a janela do app respondendo (a janela de pastas manda mensagens para ela)
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 30, QS_ALLINPUT);
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage((int)msg.wParam);
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    th.join();
+    return result;
 }
 
 std::wstring openDialog(HWND owner, const std::wstring& filter, const wchar_t* title) {
